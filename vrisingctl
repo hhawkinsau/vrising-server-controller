@@ -1,0 +1,1456 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APPID=1829350
+STEAMCMD=/usr/games/steamcmd
+INSTALL_DIR=/home/steam/vrising
+RUN_SCRIPT=/home/steam/vrising/run_vrising.sh
+PERSIST_ROOT=/srv/vrising
+HOST_JSON="$PERSIST_ROOT/Settings/ServerHostSettings.json"
+GAME_JSON="$PERSIST_ROOT/Settings/ServerGameSettings.json"
+SAVE_ROOT="$PERSIST_ROOT/Saves"
+LOGO_FILE=/home/hudson/vrising/ascii-art.txt
+DATA_DIR=/home/hudson/vrising/vrisingctl_data
+ENV_FILE=/etc/vrisingctl.env
+ENV_FILE_USER=/home/hudson/vrising/vrisingctl_data/vrisingctl.env
+STEAM_CACHE="$DATA_DIR/steamid_cache.json"
+SCRIPT_VERSION_FILE=/home/hudson/vrising/VERSION
+SCRIPT_VERSION="0.1.0-beta.1"
+
+need_root() {
+  if [[ $EUID -ne 0 ]]; then
+    exec sudo "$0" "$@"
+  fi
+}
+
+ensure_data_dir() {
+  mkdir -p "$DATA_DIR"
+}
+
+load_env() {
+  if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+  fi
+  if [[ -f "$ENV_FILE_USER" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE_USER"
+    set +a
+  fi
+}
+
+resolve_pass_secrets() {
+  if [[ "${VRISINGCTL_PASS_RESOLVED:-}" == "1" ]]; then
+    return
+  fi
+
+  local env_file=""
+  if [[ -f "$ENV_FILE_USER" ]]; then
+    env_file="$ENV_FILE_USER"
+  elif [[ -f "$ENV_FILE" ]]; then
+    env_file="$ENV_FILE"
+  fi
+
+  if [[ -n "$env_file" ]]; then
+    if grep -q 'pass://' "$env_file" 2>/dev/null; then
+      if command -v pass-cli >/dev/null 2>&1; then
+        if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+          VRISINGCTL_PASS_RESOLVED=1 exec sudo -u "$SUDO_USER" -E pass-cli run --env-file "$env_file" -- "$0" "$@"
+        else
+          VRISINGCTL_PASS_RESOLVED=1 exec pass-cli run --env-file "$env_file" -- "$0" "$@"
+        fi
+      else
+        echo "pass-cli not found, but $env_file contains pass:// references."
+        echo "Install Proton Pass CLI or run: vrisingctl set-steam-api-key <key>"
+      fi
+    fi
+  fi
+}
+
+show_logo() {
+  if [[ -f "$LOGO_FILE" ]]; then
+    cat "$LOGO_FILE"
+  fi
+}
+
+show_title() {
+  echo "V Rising Server Controller"
+  echo "Manage the server, update files, and import saves safely."
+  echo
+}
+
+choose_path() {
+  local base="$1"
+  local label="$2"
+  if ! command -v fzf >/dev/null 2>&1; then
+    echo "fzf not found. Install fzf to use the interactive path picker."
+    exit 1
+  fi
+  if [[ -z "$base" ]]; then
+    base="/home/hudson/vrising/inbox"
+  fi
+  if [[ ! -e "$base" ]]; then
+    echo "Path not found: $base"
+    exit 1
+  fi
+  find "$base" -maxdepth 6 -mindepth 1 2>/dev/null | \
+    fzf --prompt="${label} > " --height=60% --border \
+        --preview 'ls -la {} 2>/dev/null | head -n 20' \
+        --border-label="@hhawkinsau"
+}
+
+menu_saves() {
+  local cols label_pos
+  cols=$(tput cols 2>/dev/null || echo 80)
+  label_pos=$((cols - 12))
+  if [[ $label_pos -lt 1 ]]; then label_pos=1; fi
+
+  local choice
+  choice=$(printf '%s\n' \
+    "Inspect a zip (show saves + details)" \
+    "Inspect a folder (search for saves)" \
+    "Select a save inside a zip (shows path)" \
+    "Select a save inside a folder (shows path)" \
+    "Import a save from a zip (pick inside)" \
+    "Import a save from a folder (auto-detect)" \
+    "Back" | fzf --prompt="saves > " --height=50% --border \
+      --border-label="@hhawkinsau" --border-label-pos="$label_pos")
+
+  case "$choice" in
+    "Inspect a zip (show saves + details)")
+      local zip
+      zip=$(choose_path "/home/hudson/vrising/inbox" "zip path")
+      exec "$0" inspect-zip "$zip"
+      ;;
+    "Inspect a folder (search for saves)")
+      local path
+      path=$(choose_path "/home/hudson/vrising" "folder path")
+      exec "$0" inspect-path "$path"
+      ;;
+    "Select a save inside a zip (shows path)")
+      local zip rel
+      zip=$(choose_path "/home/hudson/vrising/inbox" "zip path")
+      rel=$("$0" pick-save "$zip")
+      if [[ -n "$rel" ]]; then
+        echo "$rel"
+      fi
+      exit 0
+      ;;
+    "Select a save inside a folder (shows path)")
+      local path sel
+      path=$(choose_path "/home/hudson/vrising" "folder path")
+      sel=$("$0" pick-save-path "$path")
+      if [[ -n "$sel" ]]; then
+        echo "$sel"
+      fi
+      exit 0
+      ;;
+    "Import a save from a zip (pick inside)")
+      local zip rel
+      zip=$(choose_path "/home/hudson/vrising/inbox" "zip path")
+      rel=$("$0" pick-save "$zip")
+      if [[ -z "$rel" ]]; then
+        echo "No selection made."
+        exit 1
+      fi
+      exec "$0" import-save-from-zip "$zip" "$rel"
+      ;;
+    "Import a save from a folder (auto-detect)")
+      local path
+      path=$(choose_path "/home/hudson/vrising" "folder path")
+      exec "$0" import-save "$path"
+      ;;
+    *)
+      interactive_menu
+      ;;
+  esac
+}
+
+interactive_menu() {
+  if ! command -v fzf >/dev/null 2>&1; then
+    usage
+    exit 0
+  fi
+
+  local choice
+  local cols label_pos
+  cols=$(tput cols 2>/dev/null || echo 80)
+  label_pos=$((cols - 12))
+  if [[ $label_pos -lt 1 ]]; then label_pos=1; fi
+  choice=$(printf '%s\n' \
+    "Server: Status" \
+    "Server: Restart" \
+    "Server: Logs" \
+    "Server: Update" \
+    "Saves: Manage / Import" \
+    "Config: Edit Host Settings" \
+    "Config: Edit Game Settings" \
+    "Quit" | fzf --prompt="vrisingctl > " --height=40% --border \
+      --border-label="@hhawkinsau" --border-label-pos="$label_pos")
+
+  case "$choice" in
+    "Server: Status")
+      exec "$0" status
+      ;;
+    "Server: Restart")
+      exec "$0" restart
+      ;;
+    "Server: Logs")
+      exec "$0" logs
+      ;;
+    "Server: Update")
+      exec "$0" update
+      ;;
+    "Saves: Manage / Import")
+      menu_saves
+      ;;
+    "Config: Edit Host Settings")
+      exec "$0" edit-host
+      ;;
+    "Config: Edit Game Settings")
+      exec "$0" edit-game
+      ;;
+    "Quit"|*)
+      exit 0
+      ;;
+  esac
+}
+
+set_steam_api_key() {
+  local key="$1"
+  if [[ -z "$key" ]]; then
+    echo "Missing key."
+    exit 1
+  fi
+  echo "VRISINGCTL_STEAM_API_KEY=$key" > "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  echo "Saved API key to $ENV_FILE"
+}
+
+set_steam_api_ref() {
+  local ref="$1"
+  if [[ -z "$ref" ]]; then
+    echo "Missing secret reference."
+    exit 1
+  fi
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    exec sudo -u "$SUDO_USER" -E "$0" set-steam-api-ref "$ref"
+  fi
+  echo "VRISINGCTL_STEAM_API_KEY=$ref" > "$ENV_FILE_USER"
+  chmod 600 "$ENV_FILE_USER"
+  echo "Saved secret reference to $ENV_FILE_USER"
+}
+
+latest_save_version_dir() {
+  local d
+  d=$(ls -d "$SAVE_ROOT"/v* 2>/dev/null | sort -V | tail -n1 || true)
+  if [[ -z "$d" ]]; then
+    d="$SAVE_ROOT/v4"
+    mkdir -p "$d"
+  fi
+  echo "$d"
+}
+
+ensure_appid() {
+  echo "$APPID" > "$INSTALL_DIR/steam_appid.txt"
+}
+
+set_host_json() {
+  local tmp
+  tmp=$(mktemp)
+  python3 - "$HOST_JSON" "$tmp" "$@" <<'PY'
+import json, sys
+path, tmp = sys.argv[1], sys.argv[2]
+kv = dict(arg.split("=",1) for arg in sys.argv[3:])
+with open(path) as f:
+    data = json.load(f)
+for k,v in kv.items():
+    if v.lower() in ("true","false"):
+        data[k] = v.lower() == "true"
+    elif v.isdigit():
+        data[k] = int(v)
+    else:
+        data[k] = v
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+  mv "$tmp" "$HOST_JSON"
+}
+
+extract_archive() {
+  local src="$1" dest="$2"
+  python3 - "$src" "$dest" <<'PY'
+import os, sys, tarfile, zipfile
+src, dest = sys.argv[1], sys.argv[2]
+os.makedirs(dest, exist_ok=True)
+if zipfile.is_zipfile(src):
+    with zipfile.ZipFile(src) as z:
+        z.extractall(dest)
+elif tarfile.is_tarfile(src):
+    with tarfile.open(src) as t:
+        t.extractall(dest)
+else:
+    raise SystemExit("Unsupported archive format: " + src)
+PY
+}
+
+help_general() {
+  cat <<'TXT'
+Usage: sudo ./vrisingctl <command> [args]
+
+Commands:
+  help [command]                 Show help for a command
+  enable                         Enable and start the server service
+  start | stop | restart | status
+  logs                           Journal logs (last 200 lines)
+  logfile                        Tail the game log file
+  update                         Stop, update Windows build via SteamCMD, start
+  edit-host                      Open ServerHostSettings.json in $EDITOR
+  edit-game                      Open ServerGameSettings.json in $EDITOR
+  set-host [--name N] [--description D] [--password P]
+           [--port N] [--query-port N] [--save-name N]
+           [--list-on-steam true|false] [--list-on-eos true|false]
+  import-save <path> [--save-name N]
+  import-save-from-zip <zip> <relative-path> [--save-name N]
+  inspect-zip <zip>
+  inspect-path <path>
+  pick-save <zip>
+  pick-save-path <path>
+  set-steam-api-key <key>
+  set-steam-api-ref <pass://...>
+  --version
+  set-steam-api-key <key>
+  set-steam-api-ref <pass://...>
+
+Examples:
+  sudo ./vrisingctl set-host --name "My Server" --password "secret" --save-name "world1"
+  sudo ./vrisingctl import-save /path/to/world1
+  sudo ./vrisingctl inspect-zip /home/hudson/vrising/inbox/example_my_own_vrising.zip
+  sudo ./vrisingctl inspect-path /path/to/VRising
+  sudo ./vrisingctl pick-save /home/hudson/vrising/inbox/example_my_own_vrising.zip
+  sudo ./vrisingctl pick-save-path /path/to/VRising
+  sudo ./vrisingctl import-save-from-zip /home/hudson/vrising/inbox/example_my_own_vrising.zip "VRising/Saves/v4/world1"
+TXT
+}
+
+help_cmd() {
+  case "$1" in
+    enable)
+      echo "Enable and start the server service: sudo ./vrisingctl enable"
+      ;;
+    start|stop|restart|status)
+      echo "Service control: sudo ./vrisingctl $1"
+      ;;
+    logs)
+      echo "Show journal logs: sudo ./vrisingctl logs"
+      ;;
+    logfile)
+      echo "Tail game log: sudo ./vrisingctl logfile"
+      ;;
+    update)
+      echo "Update server files (Windows build) and restart: sudo ./vrisingctl update"
+      ;;
+    edit-host)
+      echo "Edit host settings JSON: sudo ./vrisingctl edit-host"
+      ;;
+    edit-game)
+      echo "Edit game settings JSON: sudo ./vrisingctl edit-game"
+      ;;
+    set-host)
+      cat <<'TXT'
+Set common host settings in ServerHostSettings.json.
+
+Options:
+  --name N
+  --description D
+  --password P
+  --port N
+  --query-port N
+  --save-name N
+  --list-on-steam true|false
+  --list-on-eos true|false
+
+Example:
+  sudo ./vrisingctl set-host --name "My Server" --password "secret" --save-name "world1"
+TXT
+      ;;
+    import-save)
+      cat <<'TXT'
+Import a save folder or a zip/tar archive that contains a single save folder.
+
+Usage:
+  sudo ./vrisingctl import-save <path> [--save-name N]
+
+Notes:
+  - <path> can be a directory or an archive.
+  - If the archive has multiple top-level folders, use import-save-from-zip.
+TXT
+      ;;
+    import-save-from-zip)
+      cat <<'TXT'
+Import a save from a zip by providing the relative path inside the archive.
+
+Usage:
+  sudo ./vrisingctl import-save-from-zip <zip> <relative-path> [--save-name N]
+
+Example:
+  sudo ./vrisingctl import-save-from-zip /home/hudson/vrising/inbox/example_my_own_vrising.zip "VRising/Saves/v4/world1"
+TXT
+      ;;
+    inspect-zip)
+      cat <<'TXT'
+Inspect a zip for save candidates (shows name, type, password flag, autosaves, last used, start date, rules, valid).
+
+Usage:
+  sudo ./vrisingctl inspect-zip <zip>
+TXT
+      ;;
+    inspect-path)
+      cat <<'TXT'
+Inspect a directory for save candidates (works on full VRising folder or a save folder).
+
+Usage:
+  sudo ./vrisingctl inspect-path <path>
+TXT
+      ;;
+    pick-save)
+      cat <<'TXT'
+Pick a save from a zip using an interactive list (requires fzf).
+
+Usage:
+  sudo ./vrisingctl pick-save <zip>
+TXT
+      ;;
+    pick-save-path)
+      cat <<'TXT'
+Pick a save from a directory using an interactive list (requires fzf).
+
+Usage:
+  sudo ./vrisingctl pick-save-path <path>
+TXT
+      ;;
+    set-steam-api-key)
+      cat <<'TXT'
+Store Steam Web API key in /etc/vrisingctl.env for SteamID name lookups.
+
+Usage:
+  sudo ./vrisingctl set-steam-api-key <key>
+TXT
+      ;;
+    set-steam-api-ref)
+      cat <<'TXT'
+Store a secret reference (pass://...) in the user env file.
+
+Usage:
+  ./vrisingctl set-steam-api-ref 'pass://Default/Steam API Key/password'
+TXT
+      ;;
+    --version)
+      echo "vrisingctl $SCRIPT_VERSION"
+      ;;
+    *)
+      echo "Unknown command: $1"; help_general; exit 1
+      ;;
+  esac
+}
+
+usage() {
+  help_general
+}
+
+scan_candidates() {
+  local root="$1"
+  python3 - "$root" <<'PY'
+import os, sys
+root = sys.argv[1]
+def list_level(path, depth=2):
+    for dirpath, dirnames, filenames in os.walk(path):
+        rel = os.path.relpath(dirpath, path)
+        if rel == '.':
+            level = 0
+        else:
+            level = rel.count(os.sep) + 1
+        if level > depth:
+            dirnames[:] = []
+            continue
+        if level <= depth:
+            items = [d + '/' for d in dirnames] + filenames
+            items.sort()
+            print(f"{rel}/" if rel != '.' else './')
+            for item in items[:50]:
+                print(f"  {item}")
+
+def candidates(path):
+    out = []
+    for dirpath, dirnames, filenames in os.walk(path):
+        parts = dirpath.split(os.sep)
+        if 'Saves' in parts:
+            i = parts.index('Saves')
+            if len(parts) == i + 3 and parts[i+1].startswith('v'):
+                out.append(dirpath)
+        if 'CloudSaves' in parts:
+            i = parts.index('CloudSaves')
+            if len(parts) == i + 4 and parts[i+2].startswith('v'):
+                out.append(dirpath)
+    return sorted(set(out))
+
+print("Top-level structure (2 levels):")
+list_level(root, depth=2)
+print("\nCandidate save folders:")
+for c in candidates(root):
+    print(c)
+PY
+}
+
+import_from_dir() {
+  local src="$1" save_name="$2"
+  local version_dir
+
+  if [[ -z "$save_name" ]]; then
+    save_name=$(basename "$src")
+  fi
+
+  version_dir=$(latest_save_version_dir)
+  rsync -a "$src"/ "$version_dir/$save_name"/
+  chown -R steam:steam "$version_dir/$save_name"
+  set_host_json "SaveName=$save_name"
+  echo "Imported save into $version_dir/$save_name and set SaveName=$save_name"
+}
+
+inspect_zip() {
+  local zip="$1"
+  python3 - "$zip" <<'PY'
+import os, sys, zipfile, json, re, urllib.request
+zip_path = sys.argv[1]
+CACHE_FILE = os.environ.get("VRISINGCTL_STEAM_CACHE", "/home/hudson/vrising/vrisingctl_data/steamid_cache.json")
+API_KEY = os.environ.get("VRISINGCTL_STEAM_API_KEY") or os.environ.get("STEAM_API_KEY")
+
+def norm(p):
+    return p.strip("/").replace("\\", "/")
+
+def candidates(names):
+    out = set()
+    for name in names:
+        n = norm(name)
+        parts = n.split("/")
+        if len(parts) >= 4 and "Saves" in parts:
+            i = parts.index("Saves")
+            if i + 2 < len(parts) and parts[i+1].startswith("v"):
+                out.add("/".join(parts[:i+3]))
+        if len(parts) >= 5 and "CloudSaves" in parts:
+            i = parts.index("CloudSaves")
+            if i + 3 < len(parts) and parts[i+2].startswith("v"):
+                out.add("/".join(parts[:i+4]))
+    return sorted(out)
+
+with zipfile.ZipFile(zip_path) as z:
+    names = [n.replace("\\", "/") for n in z.namelist()]
+    info = {n.replace("\\", "/"): z.getinfo(n) for n in z.namelist()}
+
+print("Top-level entries (first 30):")
+for n in names[:30]:
+    print(n)
+
+def zip_dt(info_obj):
+    try:
+        y, m, d, hh, mm, ss = info_obj.date_time
+        return f"{y:04d}-{m:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+    except Exception:
+        return "unknown"
+
+def load_cache():
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_cache(cache):
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+    except Exception:
+        pass
+
+def steam_name(steamid):
+    if not steamid:
+        return None
+    cache = load_cache()
+    if steamid in cache:
+        return cache[steamid]
+    if not API_KEY:
+        return None
+    url = (
+        "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
+        f"?key={API_KEY}&steamids={steamid}"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            players = data.get("response", {}).get("players", [])
+            if players:
+                name = players[0].get("personaname")
+                if name:
+                    cache[steamid] = name
+                    save_cache(cache)
+                    return name
+    except Exception:
+        return None
+
+def summarize_candidate(prefix):
+    pfx = prefix.strip("/") + "/"
+    is_cloud = pfx.startswith("CloudSaves/")
+    owner_steamid = None
+    if is_cloud:
+        parts = pfx.split("/")
+        if len(parts) > 1 and parts[1].isdigit():
+            owner_steamid = parts[1]
+    autosave_ids = set()
+    autosave_files = []
+    has_session = False
+    host_name = None
+    host_max = None
+    host_password = None
+    host_save = None
+    start_date = None
+    host_path = pfx + "ServerHostSettings.json"
+    game_path = pfx + "ServerGameSettings.json"
+    start_path = pfx + "StartDate.json"
+
+    if host_path in info:
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                host_data = json.loads(z.read(host_path))
+                host_name = host_data.get("Name")
+                host_max = host_data.get("MaxConnectedUsers")
+                host_password = bool(host_data.get("Password"))
+                host_save = host_data.get("SaveName")
+        except Exception:
+            host_name = None
+    if start_path in info:
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                raw = z.read(start_path)
+                try:
+                    start_data = json.loads(raw)
+                    if isinstance(start_data, str):
+                        start_date = start_data
+                except Exception:
+                    start_date = raw.decode("utf-8", errors="replace").strip()
+        except Exception:
+            start_date = None
+
+    for n in names:
+        if not n.startswith(pfx):
+            continue
+        rel = n[len(pfx):]
+        if rel.startswith(".BACKUP/") or rel.startswith(".TEMP/"):
+            continue
+        if rel == "SessionId.json":
+            has_session = True
+        if rel.startswith("AutoSave_"):
+            m = re.match(r"AutoSave_(\d+)", rel)
+            if m:
+                autosave_ids.add(m.group(1))
+            autosave_files.append(n)
+        if "/AutoSave_" in rel:
+            m = re.search(r"AutoSave_(\d+)", rel)
+            if m:
+                autosave_ids.add(m.group(1))
+            autosave_files.append(n)
+
+    autosave_files = list(dict.fromkeys(autosave_files))
+    latest_autosave = None
+    last_used = None
+    if autosave_files:
+        last = max(autosave_files, key=lambda x: info[x].date_time)
+        last_used = zip_dt(info[last])
+        m = re.search(r"AutoSave_(\d+)", last)
+        if m:
+            latest_autosave = m.group(1)
+    elif host_path in info:
+        last_used = zip_dt(info[host_path])
+
+    valid = has_session and len(autosave_ids) > 0
+
+    owner_steamid = None
+    owner_name = None
+    if is_cloud:
+        parts = pfx.split("/")
+        if len(parts) > 1 and parts[1].isdigit():
+            owner_steamid = parts[1]
+            owner_name = steam_name(owner_steamid)
+
+    game_summary = {}
+    if game_path in info:
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                game_data = json.loads(z.read(game_path))
+                for key in ("GameModeType", "CastleDamageMode", "PlayerDamageMode",
+                            "DeathContainerPermission", "ClanSize", "PvPProtectionMode",
+                            "CanLootEnemyContainers", "BloodBoundEquipment", "TeleportBoundItems"):
+                    if key in game_data:
+                        game_summary[key] = game_data.get(key)
+        except Exception:
+            pass
+
+    def map_bool(v):
+        return "yes" if bool(v) else "no"
+
+    def map_enum(key, val):
+        maps = {
+            "GameModeType": {0: "PvE", 1: "PvP"},
+            "CastleDamageMode": {0: "Never", 1: "Always", 2: "TimeRestricted"},
+            "PlayerDamageMode": {0: "Always", 1: "TimeRestricted"},
+            "DeathContainerPermission": {0: "Anyone", 1: "ClanMembers", 2: "OnlySelf"},
+            "PvPProtectionMode": {0: "Disabled", 1: "VeryShort", 2: "Short", 3: "Medium", 4: "Long"},
+        }
+        if isinstance(val, str):
+            return val
+        return maps.get(key, {}).get(val)
+
+    rules = []
+    if "GameModeType" in game_summary:
+        rules.append(f"mode: {map_enum('GameModeType', game_summary['GameModeType'])}")
+    if "CastleDamageMode" in game_summary:
+        rules.append(f"castle_damage: {map_enum('CastleDamageMode', game_summary['CastleDamageMode'])}")
+    if "PlayerDamageMode" in game_summary:
+        rules.append(f"player_damage: {map_enum('PlayerDamageMode', game_summary['PlayerDamageMode'])}")
+    if "DeathContainerPermission" in game_summary:
+        rules.append(f"death_loot: {map_enum('DeathContainerPermission', game_summary['DeathContainerPermission'])}")
+    if "PvPProtectionMode" in game_summary:
+        rules.append(f"pvp_protection: {map_enum('PvPProtectionMode', game_summary['PvPProtectionMode'])}")
+    if "CanLootEnemyContainers" in game_summary:
+        rules.append(f"loot_enemy: {map_bool(game_summary['CanLootEnemyContainers'])}")
+    if "BloodBoundEquipment" in game_summary:
+        rules.append(f"blood_bound: {map_bool(game_summary['BloodBoundEquipment'])}")
+    if "TeleportBoundItems" in game_summary:
+        rules.append(f"teleport_bound: {map_bool(game_summary['TeleportBoundItems'])}")
+
+    return {
+        "path": prefix,
+        "type": "cloud" if is_cloud else "local",
+        "name": host_name or "(unknown)",
+        "max_users": host_max,
+        "password": "yes" if host_password else "no",
+        "save_name": host_save or "",
+        "owner_steamid": owner_steamid or "",
+        "owner_name": owner_name or "",
+        "autosaves": len(autosave_ids),
+        "latest_autosave": latest_autosave or "unknown",
+        "last_used": last_used or "unknown",
+        "start_date": start_date or "unknown",
+        "valid": "yes" if valid else "no",
+        "rules": rules,
+    }
+
+print("\nCandidate save folders (use with import-save-from-zip):")
+cands = [summarize_candidate(c) for c in candidates(names)]
+cands.sort(key=lambda x: x["last_used"], reverse=True)
+for c in cands:
+    print(f"- {c['path']}")
+    print(f"  type: {c['type']}")
+    print(f"  name: {c['name']}")
+    if c["max_users"] is not None:
+        print(f"  max_users: {c['max_users']}")
+    print(f"  password: {c['password']}")
+    if c["save_name"]:
+        print(f"  save_name: {c['save_name']}")
+    if c["owner_steamid"]:
+        if c["owner_name"]:
+            print(f"  owner: {c['owner_name']} ({c['owner_steamid']})")
+        else:
+            print(f"  owner_steamid: {c['owner_steamid']}")
+    print(f"  autosaves: {c['autosaves']}")
+    print(f"  latest_autosave: {c['latest_autosave']}")
+    print(f"  last_used: {c['last_used']}")
+    print(f"  start_date: {c['start_date']}")
+    if c["rules"]:
+        print(f"  rules: {', '.join(r for r in c['rules'] if r)}")
+    print(f"  valid: {c['valid']}")
+PY
+}
+
+pick_save() {
+  local zip="$1"
+  if ! command -v fzf >/dev/null 2>&1; then
+    echo "fzf not found. Install fzf to use pick-save, or run inspect-zip instead."
+    exit 1
+  fi
+  local tmp
+  tmp=$(mktemp)
+  python3 - "$zip" > "$tmp" <<'PY'
+import zipfile, json, re, sys, os, urllib.request
+zip_path = sys.argv[1]
+CACHE_FILE = os.environ.get("VRISINGCTL_STEAM_CACHE", "/home/hudson/vrising/vrisingctl_data/steamid_cache.json")
+API_KEY = os.environ.get("VRISINGCTL_STEAM_API_KEY") or os.environ.get("STEAM_API_KEY")
+
+def norm(p):
+    return p.strip("/").replace("\\", "/")
+
+def candidates(names):
+    out = set()
+    for name in names:
+        n = norm(name)
+        parts = n.split("/")
+        if len(parts) >= 4 and "Saves" in parts:
+            i = parts.index("Saves")
+            if i + 2 < len(parts) and parts[i+1].startswith("v"):
+                out.add("/".join(parts[:i+3]))
+        if len(parts) >= 5 and "CloudSaves" in parts:
+            i = parts.index("CloudSaves")
+            if i + 3 < len(parts) and parts[i+2].startswith("v"):
+                out.add("/".join(parts[:i+4]))
+    return sorted(out)
+
+def zip_dt(info_obj):
+    try:
+        y, m, d, hh, mm, ss = info_obj.date_time
+        return f"{y:04d}-{m:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+    except Exception:
+        return "unknown"
+
+def load_cache():
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_cache(cache):
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+    except Exception:
+        pass
+
+def steam_name(steamid):
+    if not steamid:
+        return None
+    cache = load_cache()
+    if steamid in cache:
+        return cache[steamid]
+    if not API_KEY:
+        return None
+    url = (
+        "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
+        f"?key={API_KEY}&steamids={steamid}"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+            players = data.get("response", {}).get("players", [])
+            if players:
+                name = players[0].get("personaname")
+                if name:
+                    cache[steamid] = name
+                    save_cache(cache)
+                    return name
+    except Exception:
+        return None
+
+def summarize(prefix, names, info):
+    pfx = prefix.strip("/") + "/"
+    is_cloud = pfx.startswith("CloudSaves/")
+    owner_steamid = None
+    if is_cloud:
+        parts = pfx.split("/")
+        if len(parts) > 1 and parts[1].isdigit():
+            owner_steamid = parts[1]
+    owner_name = steam_name(owner_steamid)
+    host_name = None
+    host_password = None
+    host_path = pfx + "ServerHostSettings.json"
+    game_path = pfx + "ServerGameSettings.json"
+    start_path = pfx + "StartDate.json"
+    start_date = None
+    if host_path in info:
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                host_data = json.loads(z.read(host_path))
+                host_name = host_data.get("Name")
+                host_password = bool(host_data.get("Password"))
+        except Exception:
+            host_name = None
+    if start_path in info:
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                raw = z.read(start_path)
+                try:
+                    start_date = json.loads(raw)
+                except Exception:
+                    start_date = raw.decode("utf-8", errors="replace").strip()
+        except Exception:
+            start_date = None
+
+    autosave_files = []
+    autosave_ids = set()
+    has_session = False
+    for n in names:
+        if not n.startswith(pfx):
+            continue
+        rel = n[len(pfx):]
+        if rel.startswith(".BACKUP/") or rel.startswith(".TEMP/"):
+            continue
+        if rel == "SessionId.json":
+            has_session = True
+        if rel.startswith("AutoSave_") or "/AutoSave_" in rel:
+            m = re.search(r"AutoSave_(\d+)", rel)
+            if m:
+                autosave_ids.add(m.group(1))
+            autosave_files.append(n)
+    autosave_files = list(dict.fromkeys(autosave_files))
+    last_used = None
+    latest_autosave = None
+    if autosave_files:
+        last = max(autosave_files, key=lambda x: info[x].date_time)
+        last_used = zip_dt(info[last])
+        m = re.search(r"AutoSave_(\d+)", last)
+        if m:
+            latest_autosave = m.group(1)
+    elif host_path in info:
+        last_used = zip_dt(info[host_path])
+
+    valid = has_session and len(autosave_ids) > 0
+
+    def map_bool(v):
+        return "yes" if bool(v) else "no"
+    def map_enum(key, val):
+        maps = {
+            "GameModeType": {0: "PvE", 1: "PvP"},
+            "CastleDamageMode": {0: "Never", 1: "Always", 2: "TimeRestricted"},
+            "PlayerDamageMode": {0: "Always", 1: "TimeRestricted"},
+            "DeathContainerPermission": {0: "Anyone", 1: "ClanMembers", 2: "OnlySelf"},
+            "PvPProtectionMode": {0: "Disabled", 1: "VeryShort", 2: "Short", 3: "Medium", 4: "Long"},
+        }
+        return maps.get(key, {}).get(val)
+
+    rules = []
+    if game_path in info:
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                game_data = json.loads(z.read(game_path))
+            if "GameModeType" in game_data:
+                rules.append(f"mode: {map_enum('GameModeType', game_data['GameModeType'])}")
+            if "CastleDamageMode" in game_data:
+                rules.append(f"castle_damage: {map_enum('CastleDamageMode', game_data['CastleDamageMode'])}")
+            if "PlayerDamageMode" in game_data:
+                rules.append(f"player_damage: {map_enum('PlayerDamageMode', game_data['PlayerDamageMode'])}")
+            if "DeathContainerPermission" in game_data:
+                rules.append(f"death_loot: {map_enum('DeathContainerPermission', game_data['DeathContainerPermission'])}")
+            if "PvPProtectionMode" in game_data:
+                rules.append(f"pvp_protection: {map_enum('PvPProtectionMode', game_data['PvPProtectionMode'])}")
+            if "CanLootEnemyContainers" in game_data:
+                rules.append(f"loot_enemy: {map_bool(game_data['CanLootEnemyContainers'])}")
+            if "BloodBoundEquipment" in game_data:
+                rules.append(f"blood_bound: {map_bool(game_data['BloodBoundEquipment'])}")
+            if "TeleportBoundItems" in game_data:
+                rules.append(f"teleport_bound: {map_bool(game_data['TeleportBoundItems'])}")
+        except Exception:
+            pass
+
+    return {
+        "path": prefix,
+        "type": "cloud" if is_cloud else "local",
+        "name": host_name or "(unknown)",
+        "owner_steamid": owner_steamid or "",
+        "owner_name": owner_name or "",
+        "password": "yes" if host_password else "no",
+        "autosaves": len(autosave_ids),
+        "latest_autosave": latest_autosave or "unknown",
+        "last_used": last_used or "unknown",
+        "start_date": start_date or "unknown",
+        "valid": "yes" if valid else "no",
+        "rules": ", ".join(r for r in rules if r),
+    }
+
+with zipfile.ZipFile(zip_path) as z:
+    names = [n.replace("\\", "/") for n in z.namelist()]
+    info = {n.replace("\\", "/"): z.getinfo(n) for n in z.namelist()}
+
+rows = [summarize(c, names, info) for c in candidates(names)]
+rows.sort(key=lambda x: x["last_used"], reverse=True)
+
+for r in rows:
+    owner_label = r["owner_name"] if r["owner_name"] else r["owner_steamid"]
+    print("\\t".join([
+        r["name"],
+        r["type"],
+        r["last_used"],
+        r["valid"],
+        owner_label,
+        r["rules"],
+        r["path"],
+    ]))
+PY
+
+  fzf --delimiter '\t' \
+      --with-nth=1,2,3,4 \
+      --preview 'awk -F "\t" "{print \"name: \"$1\"\\n\"type: \"$2\"\\n\"last_used: \"$3\"\\n\"valid: \"$4\"\\n\"owner: \"$5\"\\n\"rules: \"$6\"\\n\"path: \"$7}"' \
+      "$tmp" | awk -F '\t' '{print $7}'
+}
+
+inspect_path() {
+  local path="$1"
+  python3 - "$path" <<'PY'
+import os, sys, json, re
+root = os.path.abspath(sys.argv[1])
+
+def find_candidates(root):
+    cands = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        files = set(filenames)
+        dirs = set(dirnames)
+        has_host = "ServerHostSettings.json" in files
+        has_game = "ServerGameSettings.json" in files
+        has_session = "SessionId.json" in files
+        has_autosave_file = any(f.startswith("AutoSave_") and f.endswith(".save.gz") for f in files)
+        has_autosave_dir = any(d.startswith("AutoSave_") for d in dirs)
+        if (has_host or has_game) and (has_autosave_file or has_autosave_dir or has_session):
+            cands.add(dirpath)
+    return sorted(cands)
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+def map_bool(v):
+    return "yes" if bool(v) else "no"
+
+def map_enum(key, val):
+    maps = {
+        "GameModeType": {0: "PvE", 1: "PvP"},
+        "CastleDamageMode": {0: "Never", 1: "Always", 2: "TimeRestricted"},
+        "PlayerDamageMode": {0: "Always", 1: "TimeRestricted"},
+        "DeathContainerPermission": {0: "Anyone", 1: "ClanMembers", 2: "OnlySelf"},
+        "PvPProtectionMode": {0: "Disabled", 1: "VeryShort", 2: "Short", 3: "Medium", 4: "Long"},
+    }
+    if isinstance(val, str):
+        return val
+    return maps.get(key, {}).get(val)
+
+def summarize(path):
+    p = os.path.abspath(path)
+    parts = p.replace("\\", "/").split("/")
+    owner_steamid = None
+    if "CloudSaves" in parts:
+        i = parts.index("CloudSaves")
+        if i + 1 < len(parts) and parts[i+1].isdigit():
+            owner_steamid = parts[i+1]
+
+    host = read_json(os.path.join(p, "ServerHostSettings.json")) or {}
+    game = read_json(os.path.join(p, "ServerGameSettings.json")) or {}
+    start_date = read_text(os.path.join(p, "StartDate.json")) or "unknown"
+
+    autosave_files = []
+    autosave_ids = set()
+    for name in os.listdir(p):
+        if name.startswith("AutoSave_") and name.endswith(".save.gz"):
+            autosave_files.append(os.path.join(p, name))
+            m = re.search(r"AutoSave_(\\d+)", name)
+            if m:
+                autosave_ids.add(m.group(1))
+    for name in os.listdir(p):
+        if name.startswith("AutoSave_"):
+            d = os.path.join(p, name)
+            if os.path.isdir(d):
+                autosave_files.append(d)
+                m = re.search(r"AutoSave_(\\d+)", name)
+                if m:
+                    autosave_ids.add(m.group(1))
+
+    last_used = "unknown"
+    latest_autosave = "unknown"
+    if autosave_files:
+        last = max(autosave_files, key=lambda x: os.path.getmtime(x))
+        last_used = os.path.getmtime(last)
+        latest_autosave = max(autosave_ids) if autosave_ids else "unknown"
+        last_used = __import__("datetime").datetime.utcfromtimestamp(last_used).strftime("%Y-%m-%d %H:%M:%S")
+    elif os.path.exists(os.path.join(p, "ServerHostSettings.json")):
+        last_used = __import__("datetime").datetime.utcfromtimestamp(
+            os.path.getmtime(os.path.join(p, "ServerHostSettings.json"))
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+    valid = os.path.exists(os.path.join(p, "SessionId.json")) and len(autosave_ids) > 0
+
+    rules = []
+    if "GameModeType" in game:
+        rules.append(f"mode: {map_enum('GameModeType', game['GameModeType'])}")
+    if "CastleDamageMode" in game:
+        rules.append(f"castle_damage: {map_enum('CastleDamageMode', game['CastleDamageMode'])}")
+    if "PlayerDamageMode" in game:
+        rules.append(f"player_damage: {map_enum('PlayerDamageMode', game['PlayerDamageMode'])}")
+    if "DeathContainerPermission" in game:
+        rules.append(f"death_loot: {map_enum('DeathContainerPermission', game['DeathContainerPermission'])}")
+    if "PvPProtectionMode" in game:
+        rules.append(f"pvp_protection: {map_enum('PvPProtectionMode', game['PvPProtectionMode'])}")
+    if "CanLootEnemyContainers" in game:
+        rules.append(f"loot_enemy: {map_bool(game['CanLootEnemyContainers'])}")
+    if "BloodBoundEquipment" in game:
+        rules.append(f"blood_bound: {map_bool(game['BloodBoundEquipment'])}")
+    if "TeleportBoundItems" in game:
+        rules.append(f"teleport_bound: {map_bool(game['TeleportBoundItems'])}")
+
+    return {
+        "path": p,
+        "type": "cloud" if owner_steamid else "local",
+        "name": host.get("Name") or "(unknown)",
+        "max_users": host.get("MaxConnectedUsers"),
+        "password": "yes" if host.get("Password") else "no",
+        "save_name": host.get("SaveName") or "",
+        "owner_steamid": owner_steamid or "",
+        "autosaves": len(autosave_ids),
+        "latest_autosave": latest_autosave,
+        "last_used": last_used,
+        "start_date": start_date,
+        "valid": "yes" if valid else "no",
+        "rules": rules,
+    }
+
+print("Top-level entries (first 30):")
+count = 0
+for entry in sorted(os.listdir(root))[:30]:
+    print(entry + ("/" if os.path.isdir(os.path.join(root, entry)) else ""))
+
+print("\\nCandidate save folders:")
+cands = [summarize(c) for c in find_candidates(root)]
+cands.sort(key=lambda x: x["last_used"], reverse=True)
+for c in cands:
+    print(f"- {c['path']}")
+    print(f"  type: {c['type']}")
+    print(f"  name: {c['name']}")
+    if c["max_users"] is not None:
+        print(f"  max_users: {c['max_users']}")
+    print(f"  password: {c['password']}")
+    if c["save_name"]:
+        print(f"  save_name: {c['save_name']}")
+    if c["owner_steamid"]:
+        print(f"  owner_steamid: {c['owner_steamid']}")
+    print(f"  autosaves: {c['autosaves']}")
+    print(f"  latest_autosave: {c['latest_autosave']}")
+    print(f"  last_used: {c['last_used']}")
+    print(f"  start_date: {c['start_date']}")
+    if c["rules"]:
+        print(f"  rules: {', '.join(r for r in c['rules'] if r)}")
+    print(f"  valid: {c['valid']}")
+PY
+}
+
+pick_save_path() {
+  local path="$1"
+  if ! command -v fzf >/dev/null 2>&1; then
+    echo "fzf not found. Install fzf to use pick-save-path, or run inspect-path instead."
+    exit 1
+  fi
+  local tmp
+  tmp=$(mktemp)
+  python3 - "$path" > "$tmp" <<'PY'
+import os, sys, json, re
+root = os.path.abspath(sys.argv[1])
+
+def find_candidates(root):
+    cands = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        files = set(filenames)
+        dirs = set(dirnames)
+        has_host = "ServerHostSettings.json" in files
+        has_game = "ServerGameSettings.json" in files
+        has_session = "SessionId.json" in files
+        has_autosave_file = any(f.startswith("AutoSave_") and f.endswith(".save.gz") for f in files)
+        has_autosave_dir = any(d.startswith("AutoSave_") for d in dirs)
+        if (has_host or has_game) and (has_autosave_file or has_autosave_dir or has_session):
+            cands.add(dirpath)
+    return sorted(cands)
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def summarize(path):
+    host = read_json(os.path.join(path, "ServerHostSettings.json"))
+    name = host.get("Name") or "(unknown)"
+    last_used = "unknown"
+    autosave_files = []
+    for name_fs in os.listdir(path):
+        if name_fs.startswith("AutoSave_"):
+            autosave_files.append(os.path.join(path, name_fs))
+    if autosave_files:
+        last = max(autosave_files, key=lambda x: os.path.getmtime(x))
+        last_used = __import__("datetime").datetime.utcfromtimestamp(
+            os.path.getmtime(last)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+    return {"path": path, "name": name, "last_used": last_used}
+
+rows = [summarize(c) for c in find_candidates(root)]
+rows.sort(key=lambda x: x["last_used"], reverse=True)
+for r in rows:
+    print("\\t".join([r["name"], r["last_used"], r["path"]]))
+PY
+
+  fzf --delimiter '\t' \
+      --with-nth=1,2 \
+      --preview 'awk -F "\t" "{print \"name: \"$1\"\\n\"last_used: \"$2\"\\n\"path: \"$3}"' \
+      "$tmp" | awk -F '\t' '{print $3}'
+}
+
+list_candidates_in_dir() {
+  local path="$1"
+  python3 - "$path" <<'PY'
+import os, sys
+root = os.path.abspath(sys.argv[1])
+
+def find_candidates(root):
+    cands = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        files = set(filenames)
+        dirs = set(dirnames)
+        has_host = "ServerHostSettings.json" in files
+        has_game = "ServerGameSettings.json" in files
+        has_session = "SessionId.json" in files
+        has_autosave_file = any(f.startswith("AutoSave_") and f.endswith(".save.gz") for f in files)
+        has_autosave_dir = any(d.startswith("AutoSave_") for d in dirs)
+        if (has_host or has_game) and (has_autosave_file or has_autosave_dir or has_session):
+            cands.add(dirpath)
+    return sorted(cands)
+
+for c in find_candidates(root):
+    print(c)
+PY
+}
+
+extract_zip_subdir() {
+  local zip="$1" rel="$2" dest="$3"
+  python3 - "$zip" "$rel" "$dest" <<'PY'
+import os, sys, zipfile
+zip_path, rel, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+rel = rel.strip("/").replace("\\", "/") + "/"
+os.makedirs(dest, exist_ok=True)
+with zipfile.ZipFile(zip_path) as z:
+    members = [n for n in z.namelist() if n.replace("\\", "/").startswith(rel)]
+    if not members:
+        raise SystemExit(f"No entries matched: {rel}")
+    for n in members:
+        z.extract(n, dest)
+print(os.path.join(dest, rel))
+PY
+}
+
+ensure_data_dir
+if [[ -f "$SCRIPT_VERSION_FILE" ]]; then
+  SCRIPT_VERSION=$(cat "$SCRIPT_VERSION_FILE" 2>/dev/null || echo "$SCRIPT_VERSION")
+fi
+resolve_pass_secrets "$@"
+load_env
+export VRISINGCTL_STEAM_CACHE="$STEAM_CACHE"
+
+if [[ $# -eq 0 ]]; then
+  show_logo
+  show_title
+  interactive_menu
+fi
+
+cmd=${1:-}
+shift || true
+
+case "$cmd" in
+  help|-h|--help)
+    if [[ $# -gt 0 ]]; then
+      help_cmd "$1"
+    else
+      help_general
+    fi
+    ;;
+  enable)
+    need_root "$cmd" "$@"
+    systemctl daemon-reload
+    systemctl enable --now vrising
+    ;;
+  start|stop|restart|status)
+    need_root "$cmd" "$@"
+    systemctl "$cmd" vrising
+    ;;
+  logs)
+    need_root "$cmd" "$@"
+    journalctl -u vrising -n 200 --no-pager
+    ;;
+  logfile)
+    need_root "$cmd" "$@"
+    tail -n 200 "$PERSIST_ROOT/Logs/server.log"
+    ;;
+  update)
+    need_root "$cmd" "$@"
+    systemctl stop vrising || true
+    sudo -u steam "$STEAMCMD" +@sSteamCmdForcePlatformType windows +login anonymous +force_install_dir "$INSTALL_DIR" +app_update "$APPID" validate +quit
+    ensure_appid
+    systemctl start vrising
+    ;;
+  edit-host)
+    need_root "$cmd" "$@"
+    "${EDITOR:-nano}" "$HOST_JSON"
+    ;;
+  edit-game)
+    need_root "$cmd" "$@"
+    "${EDITOR:-nano}" "$GAME_JSON"
+    ;;
+  set-host)
+    need_root "$cmd" "$@"
+    declare -a kv
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --name) kv+=("Name=$2"); shift 2;;
+        --description) kv+=("Description=$2"); shift 2;;
+        --password) kv+=("Password=$2"); shift 2;;
+        --port) kv+=("Port=$2"); shift 2;;
+        --query-port) kv+=("QueryPort=$2"); shift 2;;
+        --save-name) kv+=("SaveName=$2"); shift 2;;
+        --list-on-steam) kv+=("ListOnSteam=$2"); shift 2;;
+        --list-on-eos) kv+=("ListOnEOS=$2"); shift 2;;
+        *) echo "Unknown option: $1"; usage; exit 1;;
+      esac
+    done
+    if [[ ${#kv[@]} -eq 0 ]]; then
+      echo "No settings provided."; exit 1
+    fi
+    set_host_json "${kv[@]}"
+    ;;
+  import-save)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    src="$1"; shift
+    save_name=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --save-name) save_name="$2"; shift 2;;
+        *) echo "Unknown option: $1"; usage; exit 1;;
+      esac
+    done
+
+    systemctl stop vrising || true
+
+    if [[ -d "$src" ]]; then
+      mapfile -t cands < <(list_candidates_in_dir "$src")
+      if [[ ${#cands[@]} -eq 0 ]]; then
+        echo "No save candidates found in: $src"
+        echo "Try: vrisingctl inspect-path $src"
+        exit 1
+      elif [[ ${#cands[@]} -eq 1 ]]; then
+        import_from_dir "${cands[0]}" "$save_name"
+      else
+        if command -v fzf >/dev/null 2>&1; then
+          chosen=$(pick_save_path "$src")
+          if [[ -z "$chosen" ]]; then
+            echo "No selection made."
+            exit 1
+          fi
+          import_from_dir "$chosen" "$save_name"
+        else
+          echo "Multiple saves found. Install fzf or run inspect-path:"
+          printf '  %s\n' "${cands[@]}"
+          exit 1
+        fi
+      fi
+    else
+      workdir=$(mktemp -d)
+      extract_archive "$src" "$workdir"
+      top_dirs=("$workdir"/*)
+      if [[ ${#top_dirs[@]} -eq 1 && -d "${top_dirs[0]}" ]]; then
+        import_from_dir "${top_dirs[0]}" "$save_name"
+      elif [[ -n "$save_name" ]]; then
+        import_from_dir "$workdir" "$save_name"
+      else
+        echo "Archive has multiple top-level entries. Use import-save-from-zip or provide --save-name."; exit 1
+      fi
+    fi
+
+    systemctl start vrising
+    ;;
+  import-save-from-zip)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 2 ]]; then
+      usage; exit 1
+    fi
+    zip="$1"; rel="$2"; shift 2
+    save_name=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --save-name) save_name="$2"; shift 2;;
+        *) echo "Unknown option: $1"; usage; exit 1;;
+      esac
+    done
+
+    systemctl stop vrising || true
+
+    workdir=$(mktemp -d)
+    extracted_dir=$(extract_zip_subdir "$zip" "$rel" "$workdir")
+    import_from_dir "$extracted_dir" "$save_name"
+    systemctl start vrising
+    ;;
+  pick-save)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    pick_save "$1"
+    ;;
+  pick-save-path)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    pick_save_path "$1"
+    ;;
+  inspect-zip)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    inspect_zip "$1"
+    ;;
+  inspect-path)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    inspect_path "$1"
+    ;;
+  set-steam-api-key)
+    need_root "$cmd" "$@"
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    set_steam_api_key "$1"
+    ;;
+  set-steam-api-ref)
+    if [[ $# -lt 1 ]]; then
+      usage; exit 1
+    fi
+    set_steam_api_ref "$1"
+    ;;
+  --version)
+    echo "vrisingctl $SCRIPT_VERSION"
+    ;;
+  *)
+    usage; exit 1
+    ;;
+esac
